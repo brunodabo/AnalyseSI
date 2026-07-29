@@ -1,0 +1,282 @@
+package sqlparser
+
+import (
+	"testing"
+)
+
+const testSQL = `
+-- MySQL dump
+DROP TABLE IF EXISTS client;
+CREATE TABLE client (
+  id_client INT NOT NULL AUTO_INCREMENT,
+  nom VARCHAR(50),
+  email VARCHAR(100),
+  PRIMARY KEY (id_client)
+);
+
+CREATE TABLE commande (
+  id_commande INT NOT NULL AUTO_INCREMENT,
+  date_commande DATETIME,
+  id_client INT NOT NULL,
+  PRIMARY KEY (id_commande),
+  FOREIGN KEY (id_client) REFERENCES client(id_client)
+);
+
+CREATE TABLE produit (
+  id_produit INT NOT NULL AUTO_INCREMENT,
+  libelle VARCHAR(100),
+  prix DECIMAL(10,2),
+  PRIMARY KEY (id_produit)
+) ENGINE=InnoDB;
+
+CREATE TABLE compose (
+  id_commande INT NOT NULL,
+  id_produit INT NOT NULL,
+  quantite INT,
+  PRIMARY KEY (id_commande, id_produit),
+  FOREIGN KEY (id_commande) REFERENCES commande(id_commande),
+  FOREIGN KEY (id_produit) REFERENCES produit(id_produit)
+);
+`
+
+func TestParseSQL(t *testing.T) {
+	tables, err := ParseSQL(testSQL)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+
+	if len(tables) != 4 {
+		t.Fatalf("expected 4 tables, got %d", len(tables))
+	}
+
+	// Check client table
+	client := tables[0]
+	if client.Name != "client" {
+		t.Errorf("expected 'client', got '%s'", client.Name)
+	}
+	if len(client.Columns) != 3 {
+		t.Fatalf("expected 3 columns in client, got %d", len(client.Columns))
+	}
+	if client.Columns[0].Name != "id_client" {
+		t.Errorf("expected 'id_client', got '%s'", client.Columns[0].Name)
+	}
+	if !client.Columns[0].PrimaryKey {
+		t.Error("expected id_client to be primary key")
+	}
+	if !client.Columns[0].AutoInc {
+		t.Error("expected id_client to be auto-increment")
+	}
+
+	// Check commande table has FK
+	commande := tables[1]
+	if len(commande.FKs) != 1 {
+		t.Fatalf("expected 1 FK in commande, got %d", len(commande.FKs))
+	}
+	if commande.FKs[0].Column != "id_client" {
+		t.Errorf("expected FK column 'id_client', got '%s'", commande.FKs[0].Column)
+	}
+	if commande.FKs[0].RefTable != "client" {
+		t.Errorf("expected FK ref 'client', got '%s'", commande.FKs[0].RefTable)
+	}
+
+	// Check compose table (composite PK)
+	compose := tables[3]
+	if !compose.Columns[0].PrimaryKey {
+		t.Error("expected id_commande to be PK in compose")
+	}
+	if len(compose.FKs) != 2 {
+		t.Fatalf("expected 2 FKs in compose, got %d", len(compose.FKs))
+	}
+
+	// Test TablesToMCD
+	mcd := TablesToMCD(tables)
+	if len(mcd.Entities) != 4 {
+		t.Fatalf("expected 4 entities, got %d", len(mcd.Entities))
+	}
+	clientEntity := mcd.GetEntity("CLIENT")
+	if clientEntity == nil {
+		t.Fatal("expected entity 'CLIENT'")
+	}
+	if len(clientEntity.Attributes) != 3 {
+		t.Fatalf("expected 3 attributes on CLIENT, got %d", len(clientEntity.Attributes))
+	}
+}
+
+func TestParseSQLEmpty(t *testing.T) {
+	_, err := ParseSQL("-- just a comment")
+	if err == nil {
+		t.Error("expected error for empty SQL")
+	}
+}
+
+func TestParseSQLPostgreSQL(t *testing.T) {
+	sql := `
+CREATE TABLE client (
+  id_client SERIAL,
+  nom VARCHAR(50),
+  PRIMARY KEY (id_client)
+);
+
+CREATE TABLE commande (
+  id_commande SERIAL,
+  date_commande TIMESTAMP,
+  id_client INT NOT NULL,
+  PRIMARY KEY (id_commande),
+  FOREIGN KEY (id_client) REFERENCES client(id_client)
+);
+`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	if len(tables) != 2 {
+		t.Fatalf("expected 2 tables, got %d", len(tables))
+	}
+	if !tables[0].Columns[0].AutoInc {
+		t.Error("expected SERIAL to be auto-increment")
+	}
+}
+
+func TestParseSQLWithBacktickQuotes(t *testing.T) {
+	sql := "CREATE TABLE `client` (\n  `id` INT NOT NULL AUTO_INCREMENT,\n  `nom` VARCHAR(50),\n  PRIMARY KEY (`id`)\n);"
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected 1 table, got %d", len(tables))
+	}
+	if tables[0].Name != "client" {
+		t.Errorf("expected 'client', got '%s'", tables[0].Name)
+	}
+	if len(tables[0].Columns) != 2 {
+		t.Fatalf("expected 2 columns, got %d", len(tables[0].Columns))
+	}
+}
+
+func TestParseSQLWithoutPK(t *testing.T) {
+	sql := `CREATE TABLE log (
+  message TEXT,
+  date TIMESTAMP
+);`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected 1 table, got %d", len(tables))
+	}
+	if len(tables[0].PKs) != 0 {
+		t.Errorf("expected no PKs, got %v", tables[0].PKs)
+	}
+}
+
+func TestParseSQLite(t *testing.T) {
+	sql := `CREATE TABLE client (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  nom TEXT NOT NULL
+);`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected 1 table, got %d", len(tables))
+	}
+	if len(tables[0].Columns) != 2 {
+		t.Fatalf("expected 2 columns, got %d", len(tables[0].Columns))
+	}
+}
+
+func TestParseSQLMultipleFK(t *testing.T) {
+	sql := `CREATE TABLE facture (
+  id INT NOT NULL AUTO_INCREMENT,
+  client_id INT NOT NULL,
+  employe_id INT NOT NULL,
+  PRIMARY KEY (id),
+  FOREIGN KEY (client_id) REFERENCES client(id),
+  FOREIGN KEY (employe_id) REFERENCES employe(id)
+);`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	if len(tables[0].FKs) != 2 {
+		t.Fatalf("expected 2 FKs, got %d", len(tables[0].FKs))
+	}
+}
+
+func TestTablesToMCD(t *testing.T) {
+	tables, _ := ParseSQL(testSQL)
+	mcd := TablesToMCD(tables)
+	if mcd == nil {
+		t.Fatal("TablesToMCD returned nil")
+	}
+	if len(mcd.Entities) != 4 {
+		t.Fatalf("expected 4 entities, got %d", len(mcd.Entities))
+	}
+	// Should have associations for FKs
+	if len(mcd.Associations) == 0 {
+		t.Error("expected at least 1 association from FK")
+	}
+	// Should have links for each FK
+	if len(mcd.Links) == 0 {
+		t.Error("expected at least 1 link from FK")
+	}
+	// Verify entity attributes are set
+	client := mcd.GetEntity("CLIENT")
+	if client == nil { t.Fatal("expected CLIENT") }
+	if len(client.Attributes) != 3 { t.Fatalf("expected 3 attributes, got %d", len(client.Attributes)) }
+}
+
+func TestTablesToMCDImplicitFKTableIDConvention(t *testing.T) {
+	// Convention {table}_id: commande.client_id references CLIENT(id)
+	sql := `
+CREATE TABLE CLIENT (id INTEGER PRIMARY KEY, nom TEXT);
+CREATE TABLE COMMANDE (id_commande INTEGER PRIMARY KEY, client_id INTEGER);
+`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	mcd := TablesToMCDWithHeuristics(tables)
+	if len(mcd.Associations) == 0 {
+		t.Error("expected an association for {table}_id convention")
+	}
+}
+
+func TestTablesToMCDImplicitFKIdTableConvention(t *testing.T) {
+	// Convention id_{table}: commande.id_client references CLIENT(id_client)
+	sql := `
+CREATE TABLE CLIENT (id_client INTEGER PRIMARY KEY, nom TEXT);
+CREATE TABLE COMMANDE (id_commande INTEGER PRIMARY KEY, id_client INTEGER);
+`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	mcd := TablesToMCDWithHeuristics(tables)
+	if len(mcd.Associations) == 0 {
+		t.Error("expected an association for id_{table} convention")
+	}
+}
+
+func TestTablesToMCDImplicitFKNoSelfReference(t *testing.T) {
+	// A primary-key-like id_{table} column in its own table must not create a self-FK
+	sql := `
+CREATE TABLE CLIENT (id_client INTEGER PRIMARY KEY, nom TEXT);
+CREATE TABLE COMMANDE (id_commande INTEGER PRIMARY KEY, id_client INTEGER, id_commande_bis INTEGER);
+`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	mcd := TablesToMCDWithHeuristics(tables)
+	// id_commande_bis is a non-PK column of COMMANDE that starts with id_commande
+	// (its own table) → must not be treated as a FK to COMMANDE itself
+	for _, as := range mcd.Associations {
+		if as.Name == "fk_commande_commande" {
+			t.Error("unexpected self-referencing association")
+		}
+	}
+}
