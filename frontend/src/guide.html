@@ -206,11 +206,18 @@
 <p>La transformation MCD → MPD dépend des cardinalités :</p>
 <table>
   <tr><th>Cardinalités</th><th>Type</th><th>Résultat</th></tr>
-  <tr><td><code>(0,N)</code> — <code>(1,N)</code></td><td>Many-to-Many</td><td>Nouvelle table avec FK</td></tr>
-  <tr><td><code>(0,N)</code> — <code>(1,1)</code></td><td>One-to-Many</td><td>FK dans la table côté "1"</td></tr>
-  <tr><td><code>(1,1)</code> — <code>(1,1)</code></td><td>One-to-One</td><td>FK reportée sur une entité</td></tr>
-  <tr><td><code>(0,N)</code> — <code>(0,1)</code></td><td>Zéro-à-Un</td><td>FK nullable</td></tr>
+  <tr><td><code>(x,N)</code> — <code>(y,N)</code></td><td>N:N</td><td>Nouvelle table d'association</td></tr>
+  <tr><td><code>(x,N)</code> — <code>(1,1)</code></td><td>1:N</td><td>FK <code>NOT NULL</code> dans la table côté « 1 »</td></tr>
+  <tr><td><code>(x,N)</code> — <code>(0,1)</code></td><td>1:N</td><td>FK nullable dans la table côté « 1 »</td></tr>
+  <tr><td><code>(1,1)</code> — <code>(1,1)</code></td><td>1:1</td><td>FK <code>NOT NULL UNIQUE</code> sur une entité</td></tr>
+  <tr><td><code>(0,1)</code> — <code>(1,1)</code></td><td>1:1</td><td>FK <code>NOT NULL UNIQUE</code> dans l'entité <code>(1,1)</code></td></tr>
+  <tr><td><code>(0,1)</code> — <code>(0,1)</code></td><td>1:1</td><td>FK nullable <code>UNIQUE</code> sur une entité</td></tr>
 </table>
+<p>La cardinalité portée par un lien est le nombre d'occurrences de l'autre
+entité liées à une occurrence de cette entité : la FK est donc portée par
+l'entité dont la cardinalité max vaut 1. Les attributs d'une association 1:N
+ou 1:1 sont repliés dans cette table ; ceux d'une association N:N vont dans la
+table d'association.</p>
 
 <h3>Exemple visuel</h3>
 

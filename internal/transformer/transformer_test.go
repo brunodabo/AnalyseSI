@@ -114,13 +114,25 @@ func TestAssociationWithAttributesBecomesPorteuse(t *testing.T) {
 
 	hasDate, hasQty, hasFK := false, false, false
 	for _, c := range achat.Columns {
-		if c.Name == "date_achat" { hasDate = true }
-		if c.Name == "quantite" { hasQty = true }
+		if c.Name == "date_achat" {
+			hasDate = true
+		}
+		if c.Name == "quantite" {
+			hasQty = true
+		}
 	}
-	if len(achat.ForeignKeys) == 2 { hasFK = true }
-	if !hasDate { t.Error("missing attribute 'date_achat'") }
-	if !hasQty { t.Error("missing attribute 'quantite'") }
-	if !hasFK { t.Errorf("expected 2 FKs, got %d", len(achat.ForeignKeys)) }
+	if len(achat.ForeignKeys) == 2 {
+		hasFK = true
+	}
+	if !hasDate {
+		t.Error("missing attribute 'date_achat'")
+	}
+	if !hasQty {
+		t.Error("missing attribute 'quantite'")
+	}
+	if !hasFK {
+		t.Errorf("expected 2 FKs, got %d", len(achat.ForeignKeys))
+	}
 }
 
 // --- Nouveaux tests ---
@@ -138,7 +150,9 @@ func TestZeroToOneAssociation(t *testing.T) {
 	}
 	// ZERO_UN should add FK to commande (the "1" side) referencing client (the "N" side)
 	commande := mpd.GetTable("commande")
-	if commande == nil { t.Fatal("expected table 'commande'") }
+	if commande == nil {
+		t.Fatal("expected table 'commande'")
+	}
 	t.Logf("FKs: %v", commande.ForeignKeys)
 }
 
@@ -168,7 +182,9 @@ func TestForeignKeyDeduplication(t *testing.T) {
 		t.Fatalf("TransformMCDToMPD failed: %v", err)
 	}
 	e2t := mpd.GetTable("e2")
-	if e2t == nil { t.Fatal("expected table 'e2'") }
+	if e2t == nil {
+		t.Fatal("expected table 'e2'")
+	}
 	if len(e2t.Columns) != 4 { // id_e2 + 3 FK dédupliquées
 		t.Fatalf("expected 4 columns in e2 (dedup), got %d", len(e2t.Columns))
 	}
@@ -178,7 +194,10 @@ func TestForeignKeyDeduplication(t *testing.T) {
 	for _, name := range expected {
 		found := false
 		for _, c := range e2t.Columns {
-			if c.Name == name { found = true; break }
+			if c.Name == name {
+				found = true
+				break
+			}
 		}
 		if !found {
 			t.Errorf("expected column %q in e2", name)
@@ -188,24 +207,21 @@ func TestForeignKeyDeduplication(t *testing.T) {
 		t.Errorf("expected 3 foreign keys in e2, got %d", len(e2t.ForeignKeys))
 	}
 
-	// Chaque FK référence la colonne du même nom dans e1 : les colonnes
-	// dédupliquées sont donc aussi présentes dans e1, avec UNIQUE.
+	// Les FK référencent la clé primaire de e1 : aucune colonne miroir ne doit
+	// être ajoutée à e1 (l'ancien comportement générait des colonnes UNIQUE
+	// sans rapport avec le modèle).
 	e1t := mpd.GetTable("e1")
 	if e1t == nil {
 		t.Fatal("expected table 'e1'")
 	}
+	if len(e1t.Columns) != 1 {
+		t.Errorf("expected only the id_e1 column in e1, got %d columns", len(e1t.Columns))
+	}
 	for _, name := range []string{"id_e1_assoc_2", "id_e1_assoc_3"} {
-		found := false
 		for _, c := range e1t.Columns {
 			if c.Name == name {
-				found = true
-				if !c.Unique {
-					t.Errorf("column %q in e1 should be UNIQUE", name)
-				}
+				t.Errorf("e1 must not contain mirrored column %q", name)
 			}
-		}
-		if !found {
-			t.Errorf("expected mirrored column %q in e1", name)
 		}
 	}
 }
@@ -294,4 +310,175 @@ func tableNames(mpd *model.MPDModel) []string {
 		names = append(names, t.Name)
 	}
 	return names
+}
+
+// --- Règles Merise des associations ---
+
+func newTestEntity(t *testing.T, mcd *model.MCDModel, name, pkCode string) *model.Entity {
+	t.Helper()
+	e := model.NewEntity(name, 0, 0)
+	e.AddAttribute(model.Attribute{Code: pkCode, Name: pkCode, Type: "INT", IsIdentifier: true})
+	if err := mcd.AddEntity(e); err != nil {
+		t.Fatalf("adding entity %s: %v", name, err)
+	}
+	return e
+}
+
+// TestAssociationCardinalityRules vérifie la règle Merise de placement des clés
+// étrangères pour les associations binaires. La cardinalité portée par un lien
+// est le nombre d'occurrences de l'AUTRE entité liées à une occurrence de cette
+// entité : la FK est donc portée par le côté dont la cardinalité max vaut 1.
+func TestAssociationCardinalityRules(t *testing.T) {
+	type card struct{ min, max string }
+	cases := []struct {
+		name    string
+		a, b    card
+		linkAB  bool // true: link A added first; false: link B added first
+		host    string
+		fkCol   string
+		notNull bool
+		unique  bool
+	}{
+		{"1:N (1,N)-(1,1)", card{"1", "N"}, card{"1", "1"}, true, "b", "id_a", true, false},
+		{"1:N (1,N)-(0,1) nullable", card{"1", "N"}, card{"0", "1"}, true, "b", "id_a", false, false},
+		{"1:N (0,N)-(1,1) NOT NULL", card{"0", "N"}, card{"1", "1"}, true, "b", "id_a", true, false},
+		{"1:N (0,N)-(0,1) nullable", card{"0", "N"}, card{"0", "1"}, true, "b", "id_a", false, false},
+		{"1:N reversed link order", card{"1", "N"}, card{"1", "1"}, false, "b", "id_a", true, false},
+		{"1:N (1,N)-(0,1) reversed link order", card{"1", "N"}, card{"0", "1"}, false, "b", "id_a", false, false},
+		{"1:1 (1,1)-(1,1)", card{"1", "1"}, card{"1", "1"}, true, "b", "a_id_a", true, true},
+		{"1:1 (0,1)-(1,1)", card{"0", "1"}, card{"1", "1"}, true, "b", "a_id_a", true, true},
+		{"1:1 (1,1)-(0,1)", card{"1", "1"}, card{"0", "1"}, true, "a", "b_id_b", true, true},
+		{"1:1 (0,1)-(0,1)", card{"0", "1"}, card{"0", "1"}, true, "b", "a_id_a", false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mcd := model.NewMCDModel()
+			newTestEntity(t, mcd, "A", "id_a")
+			newTestEntity(t, mcd, "B", "id_b")
+			if err := mcd.AddAssociation(model.NewAssociation("r", 0, 0)); err != nil {
+				t.Fatal(err)
+			}
+			linkA := model.NewLink("A", "r", tc.a.min, tc.a.max)
+			linkB := model.NewLink("B", "r", tc.b.min, tc.b.max)
+			if tc.linkAB {
+				_ = mcd.AddLink(linkA)
+				_ = mcd.AddLink(linkB)
+			} else {
+				_ = mcd.AddLink(linkB)
+				_ = mcd.AddLink(linkA)
+			}
+
+			mpd, err := transformer.TransformMCDToMPD(mcd)
+			if err != nil {
+				t.Fatalf("TransformMCDToMPD: %v", err)
+			}
+
+			totalFK := 0
+			for _, tbl := range mpd.Tables {
+				totalFK += len(tbl.ForeignKeys)
+			}
+			if totalFK != 1 {
+				t.Fatalf("expected exactly 1 FK, got %d", totalFK)
+			}
+
+			hostTbl := mpd.GetTable(tc.host)
+			if hostTbl == nil {
+				t.Fatalf("expected table %q", tc.host)
+			}
+			if _, ok := hostTbl.ForeignKeys[tc.fkCol]; !ok {
+				t.Errorf("expected FK %q in %s, got %v", tc.fkCol, tc.host, hostTbl.ForeignKeys)
+			}
+			var found *model.Column
+			for i := range hostTbl.Columns {
+				if hostTbl.Columns[i].Name == tc.fkCol {
+					found = &hostTbl.Columns[i]
+				}
+			}
+			if found == nil {
+				t.Fatalf("FK column %q not found in %s", tc.fkCol, tc.host)
+			}
+			if found.NotNull != tc.notNull {
+				t.Errorf("NotNull: expected %v, got %v", tc.notNull, found.NotNull)
+			}
+			if found.Unique != tc.unique {
+				t.Errorf("Unique: expected %v, got %v", tc.unique, found.Unique)
+			}
+
+			// The referenced table must be the other entity (not the host).
+			ref := hostTbl.ForeignKeys[tc.fkCol]
+			if ref == tc.host {
+				t.Errorf("FK must not reference its own table")
+			}
+		})
+	}
+}
+
+// A 1:N association that carries attributes must be folded into the "1" side
+// table in Merise (no association table), the attributes joining the FK.
+func TestOneToManyAssociationWithAttributesIsFolded(t *testing.T) {
+	mcd := model.NewMCDModel()
+	newTestEntity(t, mcd, "A", "id_a")
+	newTestEntity(t, mcd, "B", "id_b")
+	assoc := model.NewAssociation("r", 0, 0)
+	assoc.AddAttribute(model.Attribute{Code: "date_r", Name: "date_r", Type: "DATE"})
+	_ = mcd.AddAssociation(assoc)
+	_ = mcd.AddLink(model.NewLink("A", "r", "1", "N"))
+	_ = mcd.AddLink(model.NewLink("B", "r", "1", "1"))
+
+	mpd, err := transformer.TransformMCDToMPD(mcd)
+	if err != nil {
+		t.Fatalf("TransformMCDToMPD: %v", err)
+	}
+	if mpd.GetTable("r") != nil {
+		t.Error("a 1:N association with attributes must not create an association table")
+	}
+	b := mpd.GetTable("b")
+	if b == nil {
+		t.Fatal("expected table b")
+	}
+	hasDate, hasFK := false, false
+	for _, c := range b.Columns {
+		if c.Name == "date_r" {
+			hasDate = true
+		}
+	}
+	if _, ok := b.ForeignKeys["id_a"]; ok {
+		hasFK = true
+	}
+	if !hasDate {
+		t.Error("expected association attribute date_r folded into b")
+	}
+	if !hasFK {
+		t.Errorf("expected FK id_a in b, got %v", b.ForeignKeys)
+	}
+}
+
+// The FK must reference the entity identifier, not blindly its first attribute.
+func TestForeignKeyUsesIdentifierNotFirstAttribute(t *testing.T) {
+	mcd := model.NewMCDModel()
+	a := model.NewEntity("A", 0, 0)
+	a.AddAttribute(model.Attribute{Code: "libelle", Name: "libelle", Type: "VARCHAR", Size: 30})
+	a.AddAttribute(model.Attribute{Code: "code_a", Name: "code_a", Type: "INT", IsIdentifier: true})
+	_ = mcd.AddEntity(a)
+	newTestEntity(t, mcd, "B", "id_b")
+
+	_ = mcd.AddAssociation(model.NewAssociation("r", 0, 0))
+	_ = mcd.AddLink(model.NewLink("A", "r", "1", "N"))
+	_ = mcd.AddLink(model.NewLink("B", "r", "1", "1"))
+
+	mpd, err := transformer.TransformMCDToMPD(mcd)
+	if err != nil {
+		t.Fatalf("TransformMCDToMPD: %v", err)
+	}
+	b := mpd.GetTable("b")
+	if b == nil {
+		t.Fatal("expected table b")
+	}
+	if _, ok := b.ForeignKeys["code_a"]; !ok {
+		t.Errorf("expected FK on identifier code_a, got %v", b.ForeignKeys)
+	}
+	if _, ok := b.ForeignKeys["libelle"]; ok {
+		t.Error("FK must not reference the first non-identifier attribute")
+	}
 }

@@ -209,67 +209,50 @@ type Column struct {
 
 ### 4.1 Règles de transformation
 
-Le moteur analyse les cardinalités des associations pour déterminer le type de transformation :
+La cardinalité portée par un lien `(min,max)` est le nombre d'occurrences de
+**l'autre entité** associées à une occurrence de l'entité de ce lien (exemple :
+`CLIENT (0,N) — passer — (1,1) COMMANDE` : un client passe 0 à N commandes, une
+commande est passée par exactement 1 client).
 
-| Type d'association | Cardinalités Résultante |
+| Cardinalités | Transformation |
 |---|---|
-| **PORTEUSE** | Nouvelle table avec FK vers chaque entité |
-| **UN_N** | FK dans l'entité côté 1, référence l'entité côté N |
-| **ZERO_N** | FK dans l'entité côté 1, nullable |
-| **UN_UN** | FK dans une entité, référence l'autre |
-| **ZERO_UN** | FK dans une entité, nullable |
+| `(x,N)` / `(y,N)` | **PORTEUSE** : table d'association (N:N) |
+| `(x,N)` / `(y,1)` | **1:N** : FK dans l'entité dont le lien a max = 1, référençant la PK côté N ; `NOT NULL` si `y = 1`, sinon nullable |
+| `(1,1)` / `(1,1)` | **1:1** : une seule FK, `UNIQUE` |
+| `(0,1)` / `(1,1)` | **1:1** : FK dans l'entité `(1,1)` (côté obligatoire), `NOT NULL UNIQUE` |
+| `(0,1)` / `(0,1)` | **1:1** : FK sur une des deux entités, nullable, `UNIQUE` |
+| plus de 2 liens (n-aire) | table d'association avec une FK par entité |
+| association avec attributs | 1:N / 1:1 : attributs repliés dans la table qui porte la FK ; N:N / n-aire : attributs dans la table d'association |
 
-```mermaid
-flowchart TB
-    subgraph MCD["Analyse des cardinalités"]
-        direction TB
-        C1["Nb liens > 2
-ou attributs portés ?"] -->|"Oui"| PORTEUSE["PORTEUSE :
-Table porteuse"]
-        C1 -->|"Non"| C2["Analyse cardMin / cardMax"]
-        C2 -->|"Tous cardMax = N"| PORTEUSE
-        C2 -->|"Tous cardMax = 1"| C3["Présence de (0,1) ?"]
-        C3 -->|"Oui"| ZERO_UN["ZERO_UN :
-FK nullable"]
-        C3 -->|"Non"| UN_UN["UN_UN :
-FK sur une entité"]
-        C2 -->|"Mixte"| C4["Présence de (0,N) ?"]
-        C4 -->|"Oui"| ZERO_N["ZERO_N :
-FK nullable"]
-        C4 -->|"Non"| UN_N["UN_N :
-FK dans entité côté 1"]
-    end
-```
+Le placement de la FK dépend uniquement des cardinalités **max** : il ne dépend
+pas de l'ordre d'ajout des liens.
 
 ### 4.2 Logique de classification
 
 ```go
 func associationType(assoc *Association, mcd *MCDModel) string {
-    // >2 liens ou attributs → toujours porteuse
-    if len(links) > 2 || len(assoc.Attributes) > 0 { return "PORTEUSE" }
-
-    // Analyse des cardinalités
-    porteuse := true  // tous les cardMax = "N"
-    unUn := true      // tous les cardMax = "1"
-    zeroN := false    // au moins un (0,N)
-    zeroUn := false   // au moins un (0,1)
-
-    // Résultat
-    if porteuse → "PORTEUSE"
-    if zeroUn   → "ZERO_UN"
-    if unUn     → "UN_UN"
-    if zeroN    → "ZERO_N"
-    else        → "UN_N"
+    links := mcd.GetLinksForAssociation(assoc.Name)
+    if len(links) != 2 { return "PORTEUSE" } // n-aire ou réflexive
+    nCount := 0
+    for _, l := range links {
+        if l.CardMax == "N" { nCount++ }
+    }
+    switch nCount {
+    case 2: return "PORTEUSE" // N:N
+    case 1: return "1:N"
+    default: return "1:1"
+    }
 }
 ```
 
-### 4.3 Règles de nommage des FK
+### 4.3 Règles de nommage et de référence des FK
 
-- **UN_N / ZERO_N** : `{PK_entite_N}` (sans préfixe), ajoutée dans la table de l'entité « 1 »
-- **UN_UN / ZERO_UN** : `{table}_{PK}`
+- **1:N** : `{PK_entite_N}` (sans préfixe), ajoutée dans la table de l'entité « 1 »
+- **1:1** : `{table_referencee}_{PK}`
 - **Déduplication** : si le nom par défaut existe déjà (plusieurs associations entre les mêmes entités), la première FK garde le nom simple et les suivantes portent le suffixe `_{nom_association}` (ex. `id_e1`, `id_e1_a2`, `id_e1_a3`)
-- **Référence du même nom** : chaque FK référence la colonne **du même nom** dans la table référencée. Lorsque le nom de la FK est dédupliqué (`id_e1_a2`, `id_e1_a3`…), la colonne correspondante est aussi ajoutée à la table référencée, avec une contrainte `UNIQUE` (requise pour référencer une colonne qui n'est pas la clé primaire) :
-  - `FOREIGN KEY (id_e1_a2) REFERENCES e1 (id_e1_a2)`
+- **Référence** : chaque FK référence la **clé primaire** de la table référencée (`FOREIGN KEY (id_e1_a2) REFERENCES e1 (id_e1)`). Aucune colonne miroir `UNIQUE` n'est ajoutée à la table référencée.
+- **Tables à clé primaire composite** : pas d'`AUTO_INCREMENT` / `SERIAL` ; l'auto-incrément n'est émis que pour une PK simple de type entier.
+- **Limite connue** : les entités à clé primaire composite (plusieurs attributs identifiants) ne sont pas entièrement prises en charge pour les FK ; seule la première colonne identifiante est reprise.
 
 ---
 

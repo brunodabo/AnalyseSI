@@ -194,6 +194,20 @@ func TestGenerateSQLManyToMany(t *testing.T) {
 	if !strings.Contains(sql, "REFERENCES course") {
 		t.Error("expected FK reference to course")
 	}
+
+	// The junction table has a composite primary key made of two FK columns:
+	// AUTO_INCREMENT must not be emitted on its first column.
+	idx := strings.Index(sql, "CREATE TABLE student_course")
+	if idx < 0 {
+		t.Fatal("junction table not found")
+	}
+	junction := sql[idx:]
+	if end := strings.Index(junction, "ENGINE=InnoDB"); end >= 0 {
+		junction = junction[:end]
+	}
+	if strings.Contains(junction, "AUTO_INCREMENT") {
+		t.Errorf("junction table must not use AUTO_INCREMENT:\n%s", junction)
+	}
 }
 
 func TestAllGeneratorsImplementInterface(t *testing.T) {

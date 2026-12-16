@@ -29,7 +29,6 @@ type Generator interface {
 	TypesWithoutSize() map[string]bool
 }
 
-
 // generators maps syntax names to their implementation.
 var generators = map[string]Generator{}
 
@@ -82,22 +81,28 @@ func GenerateSQL(mpd *model.MPDModel, syntax string) string {
 	return sb.String()
 }
 
-// refPK returns the column to reference in the referenced table.
-// If the referenced table contains a column with the same name as the FK
-// column, that column is used (règle « la FK référence la colonne du même
-// nom ») ; sinon la clé primaire de la table est utilisée.
-func refPK(mpd *model.MPDModel, refTable, colName string) string {
+// refPK returns the column referenced by a foreign key pointing to refTable:
+// the primary key of that table. A foreign key always references the
+// identifier of the target entity (Merise rule). The previous behaviour of
+// preferring a column with the same name as the FK column has been removed: it
+// generated bogus UNIQUE columns in the referenced table.
+func refPK(mpd *model.MPDModel, refTable, fallback string) string {
 	refTbl := mpd.GetTable(refTable)
 	if refTbl == nil {
-		return colName
-	}
-	for _, c := range refTbl.Columns {
-		if c.Name == colName {
-			return colName
-		}
+		return fallback
 	}
 	if len(refTbl.PrimaryKeys) > 0 {
 		return refTbl.PrimaryKeys[0]
 	}
-	return colName
+	return fallback
+}
+
+// isIntegerType reports whether t is an integer SQL type eligible for
+// auto-increment / sequence generation.
+func isIntegerType(t string) bool {
+	switch strings.ToUpper(t) {
+	case "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT":
+		return true
+	}
+	return false
 }

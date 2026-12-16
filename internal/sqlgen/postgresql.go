@@ -25,7 +25,6 @@ func (PostgreSQLGen) CreateTable(tbl *model.Table, mpd *model.MPDModel) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("CREATE TABLE %s (", tbl.Name))
 	first := true
-	firstCol := true
 
 	for _, col := range tbl.Columns {
 		if !first {
@@ -35,7 +34,9 @@ func (PostgreSQLGen) CreateTable(tbl *model.Table, mpd *model.MPDModel) string {
 
 		colType := col.Type
 
-		if firstCol && col.PrimaryKey {
+		// SERIAL/BIGSERIAL only on a single integer primary key, never on a
+		// composite key (N:N association tables).
+		if col.PrimaryKey && len(tbl.PrimaryKeys) == 1 && isIntegerType(col.Type) {
 			if colType == "INT" {
 				colType = "SERIAL"
 			} else if colType == "BIGINT" {
@@ -56,7 +57,6 @@ func (PostgreSQLGen) CreateTable(tbl *model.Table, mpd *model.MPDModel) string {
 		if col.Unique {
 			colDef += " UNIQUE"
 		}
-		firstCol = false
 		sb.WriteString(colDef)
 	}
 

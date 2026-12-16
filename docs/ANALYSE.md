@@ -65,7 +65,7 @@ go test ./cmd/analysesi/ -v
 | Package | Code non testé |
 |---|---|
 | `model` | Fonctions `GetLinksForEntity`, `clearIndex` (legacy) |
-| `transformer` | Branche `ZERO_N` (peu utilisée), associations réflexives |
+| `transformer` | Associations réflexives (un lien) et associations n-aires |
 | `asioutil` | Export se base sur le test round-trip uniquement |
 | `app.go` | **0%** — pas de tests sur les méthodes Wails (dépend du runtime) |
 | `cmd/analysesi` | **0%** — pas de tests sur le CLI |
@@ -126,7 +126,7 @@ Respect de la règle Go : `internal/` n'est pas importable de l'extérieur.
 |---|---|---|
 | 🔴 Haute | ~~Ajouter des tests pour `app.go`~~ | ⏳ Dépend du runtime Wails |
 | 🟡 Moyenne | ~~Ajouter des tests pour le CLI `cmd/analysesi`~~ | ✅ Fait (3 tests) |
-| 🟡 Moyenne | ~~Tester les branches `ZERO_N` et associations réflexives~~ | ✅ Fait |
+| 🟡 Moyenne | ~~Tester les branches `ZERO_N` et associations réflexives~~ | ✅ Fait (règles Merise des associations couvertes) |
 | 🟢 Basse | ~~Atteindre 100% de couverture sur `model/`~~ | ✅ **100%** |
 | 🟢 Basse | Couvrir `parser/` (87%) et `transformer/` (90%) | ⏳ En cours |
 

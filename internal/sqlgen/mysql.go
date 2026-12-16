@@ -33,7 +33,6 @@ func (MySQLGen) CreateTable(tbl *model.Table, mpd *model.MPDModel) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("CREATE TABLE %s (", tbl.Name))
 	first := true
-	firstCol := true
 
 	for _, col := range tbl.Columns {
 		if !first {
@@ -51,10 +50,12 @@ func (MySQLGen) CreateTable(tbl *model.Table, mpd *model.MPDModel) string {
 		if col.Unique {
 			colDef += " UNIQUE"
 		}
-		if firstCol && col.PrimaryKey {
+		// AUTO_INCREMENT only on a single integer primary key. In particular it
+		// must not be applied to composite keys (N:N association tables), where
+		// the first column is a foreign key.
+		if col.PrimaryKey && len(tbl.PrimaryKeys) == 1 && isIntegerType(col.Type) {
 			colDef += " AUTO_INCREMENT"
 		}
-		firstCol = false
 		sb.WriteString(colDef)
 	}
 

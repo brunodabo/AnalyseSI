@@ -23,6 +23,7 @@ type parsedFK struct {
 	Column    string
 	RefTable  string
 	RefColumn string
+	NotNull   bool
 }
 
 // ParsedTable holds one table extracted from SQL DDL.
@@ -215,6 +216,16 @@ func ParseSQL(input string) ([]ParsedTable, error) {
 			tbl.Columns = append(tbl.Columns, col)
 		}
 
+		// Link each declared FK to the nullability of its column.
+		for i := range tbl.FKs {
+			for _, c := range tbl.Columns {
+				if strings.EqualFold(c.Name, tbl.FKs[i].Column) {
+					tbl.FKs[i].NotNull = c.NotNull
+					break
+				}
+			}
+		}
+
 		tables = append(tables, tbl)
 	}
 
@@ -288,11 +299,19 @@ func createAssociationsForFKs(mcd *model.MCDModel, srcTable string, fks []parsed
 	}
 
 	for refTable := range fkGroups {
-		if mcd.GetEntity(strings.ToUpper(refTable)) == nil {
+		srcEntity := mcd.GetEntity(strings.ToUpper(srcTable))
+		if srcEntity == nil || mcd.GetEntity(strings.ToUpper(refTable)) == nil {
 			continue
 		}
-		if mcd.GetEntity(strings.ToUpper(srcTable)) == nil {
-			continue
+		// Mark the FK column(s) kept in the entity attributes by the reverse
+		// engineering, so the transformer can reuse them instead of adding a
+		// duplicate column when generating the MPD again.
+		for _, fk := range fkGroups[refTable] {
+			for i := range srcEntity.Attributes {
+				if strings.EqualFold(srcEntity.Attributes[i].Code, fk.Column) {
+					srcEntity.Attributes[i].IsForeignKey = true
+				}
+			}
 		}
 		// Avoid duplicate associations
 		assocName := fmt.Sprintf("fk_%s_%s", srcTable, refTable)
@@ -300,10 +319,26 @@ func createAssociationsForFKs(mcd *model.MCDModel, srcTable string, fks []parsed
 			continue
 		}
 
+		// Merise: the table that holds the foreign key is the "1" side
+		// (COMMANDE (1,1) — passer — CLIENT (0,N)); the referenced table is the
+		// "N" side. The min cardinality of the FK side follows the FK column's
+		// NOT NULL constraint.
+		notNull := true
+		for _, fk := range fkGroups[refTable] {
+			if !fk.NotNull {
+				notNull = false
+				break
+			}
+		}
+		srcMin := "0"
+		if notNull {
+			srcMin = "1"
+		}
+
 		assoc := model.NewAssociation(assocName, 0, 0)
 		_ = mcd.AddAssociation(assoc)
-		_ = mcd.AddLink(model.NewLink(strings.ToUpper(srcTable), assocName, "0", "N"))
-		_ = mcd.AddLink(model.NewLink(strings.ToUpper(refTable), assocName, "1", "1"))
+		_ = mcd.AddLink(model.NewLink(strings.ToUpper(srcTable), assocName, srcMin, "1"))
+		_ = mcd.AddLink(model.NewLink(strings.ToUpper(refTable), assocName, "0", "N"))
 	}
 }
 
@@ -348,7 +383,7 @@ func detectImplicitFKs(t ParsedTable, allTables []ParsedTable) []parsedFK {
 				if pks, ok := tablePKs[potentialTable]; ok && len(pks) > 0 {
 					refPK = pks[0]
 				}
-				detected = append(detected, parsedFK{Column: col.Name, RefTable: potentialTable, RefColumn: refPK})
+				detected = append(detected, parsedFK{Column: col.Name, RefTable: potentialTable, RefColumn: refPK, NotNull: col.NotNull})
 				seen[colLower] = true
 				continue
 			}
@@ -369,7 +404,7 @@ func detectImplicitFKs(t ParsedTable, allTables []ParsedTable) []parsedFK {
 						}
 					}
 				}
-				detected = append(detected, parsedFK{Column: col.Name, RefTable: potentialTable, RefColumn: refCol})
+				detected = append(detected, parsedFK{Column: col.Name, RefTable: potentialTable, RefColumn: refCol, NotNull: col.NotNull})
 				seen[colLower] = true
 				continue
 			}
@@ -387,7 +422,7 @@ func detectImplicitFKs(t ParsedTable, allTables []ParsedTable) []parsedFK {
 					// Check if column starts with {table}_{pk}
 					prefix := tblLower + "_" + pk
 					if strings.HasPrefix(colLower, prefix) && !seen[colLower] {
-						detected = append(detected, parsedFK{Column: col.Name, RefTable: tblLower, RefColumn: pk})
+						detected = append(detected, parsedFK{Column: col.Name, RefTable: tblLower, RefColumn: pk, NotNull: col.NotNull})
 						seen[colLower] = true
 						break
 					}
@@ -397,7 +432,7 @@ func detectImplicitFKs(t ParsedTable, allTables []ParsedTable) []parsedFK {
 						// Check if the prefix part looks like another table or is generic
 						// Only apply if the column also contains an _id pattern
 						if strings.Contains(colLower, "_id_") || strings.Count(colLower, "_") >= 2 {
-							detected = append(detected, parsedFK{Column: col.Name, RefTable: tblLower, RefColumn: pk})
+							detected = append(detected, parsedFK{Column: col.Name, RefTable: tblLower, RefColumn: pk, NotNull: col.NotNull})
 							seen[colLower] = true
 							break
 						}

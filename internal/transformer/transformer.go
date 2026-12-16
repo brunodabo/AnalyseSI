@@ -7,6 +7,13 @@ import (
 	"github.com/brunodabo/analysesi/internal/model"
 )
 
+// Association kinds used by the MCD → MPD transformation.
+const (
+	assocPorteuse  = "PORTEUSE" // association table (N:N, n-ary, or malformed)
+	assocOneToMany = "1:N"      // FK goes into the entity whose max cardinality is 1
+	assocOneToOne  = "1:1"      // both sides max 1 → FK on one side, UNIQUE
+)
+
 // normalizeType maps legacy/special types to standard SQL types.
 func normalizeType(t string) string {
 	switch strings.ToUpper(t) {
@@ -19,46 +26,37 @@ func normalizeType(t string) string {
 	}
 }
 
-// Determine association type based on cardinalities and attributes.
+// associationType classifies an association for the MCD → MPD transformation.
+//
+// Merise convention used by AnalyseSI (and by the original Java tool): the
+// cardinality stored on a link (cardmin, cardmax) is the number of occurrences
+// of the OTHER entity associated with one occurrence of the entity on that link.
+// Consequently:
+//
+//   - max "N" on both links → N:N → association table;
+//   - max "N" on one link and "1" on the other → 1:N → the FK belongs to the
+//     entity whose own link has max "1" (it references the entity on the N side);
+//   - max "1" on both links → 1:1 → FK on one of the two sides, UNIQUE;
+//   - more than two links (n-ary) or a single link → association table.
 func associationType(assoc *model.Association, mcd *model.MCDModel) string {
 	links := mcd.GetLinksForAssociation(assoc.Name)
-
-	if len(links) > 2 || len(assoc.Attributes) > 0 {
-		return "PORTEUSE"
+	if len(links) != 2 {
+		return assocPorteuse
 	}
 
-	porteuse := true
-	unUn := true
-	zeroN := false
-	zeroUn := false
-
+	nCount := 0
 	for _, l := range links {
-		if l.CardMax != "N" {
-			porteuse = false
-		}
-		if l.CardMax != "1" {
-			unUn = false
-		}
-		if l.CardMin == "0" {
-			if l.CardMax != "1" {
-				zeroN = true
-			} else {
-				zeroUn = true
-			}
+		if l.CardMax == "N" {
+			nCount++
 		}
 	}
-
-	switch {
-	case porteuse:
-		return "PORTEUSE"
-	case zeroUn:
-		return "ZERO_UN"
-	case unUn:
-		return "UN_UN"
-	case zeroN:
-		return "ZERO_N"
+	switch nCount {
+	case 2:
+		return assocPorteuse
+	case 1:
+		return assocOneToMany
 	default:
-		return "UN_N"
+		return assocOneToOne
 	}
 }
 
@@ -70,6 +68,87 @@ func columnExists(tbl *model.Table, name string) bool {
 		}
 	}
 	return false
+}
+
+// uniqueColumnName returns base if it is free in the table, otherwise
+// base_suffix, base_suffix_2, … until a free name is found.
+func uniqueColumnName(tbl *model.Table, base, suffix string) string {
+	name := base
+	if !columnExists(tbl, name) {
+		return name
+	}
+	name = base + "_" + suffix
+	for i := 2; columnExists(tbl, name); i++ {
+		name = fmt.Sprintf("%s_%s_%d", base, suffix, i)
+	}
+	return name
+}
+
+// entityPrimaryKey returns the identifier attribute used when another table
+// references the entity. It uses Entity.Identifiers (and the IsIdentifier flag)
+// before falling back to the first attribute for models without an identifier.
+func entityPrimaryKey(entity *model.Entity) (model.Attribute, bool) {
+	if entity == nil || len(entity.Attributes) == 0 {
+		return model.Attribute{}, false
+	}
+	for _, code := range entity.Identifiers {
+		for _, a := range entity.Attributes {
+			if a.Code == code {
+				return a, true
+			}
+		}
+	}
+	for _, a := range entity.Attributes {
+		if a.IsIdentifier {
+			return a, true
+		}
+	}
+	return entity.Attributes[0], true
+}
+
+// hasForeignKeyConstraint reports whether a column already carries a foreign
+// key constraint in the table being built.
+func hasForeignKeyConstraint(tbl *model.Table, colName string) bool {
+	if tbl == nil {
+		return false
+	}
+	_, ok := tbl.ForeignKeys[colName]
+	return ok
+}
+
+// addAssociationAttributes copies the attributes carried by an association
+// into the table that already represents the association (folding for 1:N and
+// 1:1, or the association table for N:N / n-ary).
+func addAssociationAttributes(tbl *model.Table, assoc *model.Association) {
+	for _, attr := range assoc.Attributes {
+		if columnExists(tbl, attr.Code) {
+			continue
+		}
+		tbl.AddColumn(model.Column{
+			Name: attr.Code,
+			Type: normalizeType(attr.Type),
+			Size: attr.Size,
+		})
+	}
+}
+
+// chooseOneToOneHost picks the side that carries the FK in a 1:1 association.
+// The mandatory side (cardmin "1") is preferred so that the FK can be NOT NULL;
+// when both sides (or neither) are mandatory, the second link is used to keep
+// the result deterministic.
+func chooseOneToOneHost(links []*model.Link) *model.Link {
+	mandatory := 0
+	var preferred *model.Link
+	for _, l := range links {
+		if l.CardMin == "1" {
+			mandatory++
+			preferred = l
+		}
+	}
+	if mandatory == 1 {
+		return preferred
+	}
+	return links[1]
 }
 
 // TransformMCDToMPD converts a conceptual data model (MCD) to a physical data model (MPD).
@@ -105,11 +184,9 @@ func TransformMCDToMPD(mcd *model.MCDModel) (*model.MPDModel, error) {
 
 		switch assocType {
 
-		case "PORTEUSE":
+		case assocPorteuse:
 			tableName := strings.ToLower(assoc.Name)
-
-			// If a table with this name already exists (entity with same name),
-			// add columns and FKs to it instead of creating a duplicate
+			isNew := mpd.GetTable(tableName) == nil
 			tbl := mpd.GetTable(tableName)
 			if tbl == nil {
 				tbl = model.NewTable(tableName)
@@ -119,17 +196,24 @@ func TransformMCDToMPD(mcd *model.MCDModel) (*model.MPDModel, error) {
 
 			for _, l := range links {
 				entity := mcd.GetEntity(l.EntityName)
-				if entity == nil || len(entity.Attributes) == 0 {
+				if entity == nil {
 					continue
 				}
-				pkAttr := entity.Attributes[0]
-				colName := pkAttr.Code
+				pkAttr, ok := entityPrimaryKey(entity)
+				if !ok {
+					continue
+				}
 
-				// Skip if column already exists (collision with entity table)
+				colName := pkAttr.Code
+				if isNew || !columnExists(tbl, colName) {
+					colName = uniqueColumnName(tbl, colName, strings.ToLower(assoc.Name))
+				}
+
 				if !columnExists(tbl, colName) {
 					tbl.AddColumn(model.Column{
 						Name:       colName,
 						Type:       normalizeType(pkAttr.Type),
+						Size:       pkAttr.Size,
 						PrimaryKey: true,
 						NotNull:    true,
 					})
@@ -137,107 +221,109 @@ func TransformMCDToMPD(mcd *model.MCDModel) (*model.MPDModel, error) {
 				tbl.AddForeignKey(colName, strings.ToLower(entity.Name))
 			}
 
-			for _, attr := range assoc.Attributes {
-				tbl.AddColumn(model.Column{
-					Name: attr.Code,
-					Type: normalizeType(attr.Type),
-					Size: attr.Size,
-				})
-			}
+			addAssociationAttributes(tbl, assoc)
 
-			// Only add the table if it's new
-			if mpd.GetTable(tableName) == nil {
+			if isNew {
 				if err := mpd.AddTable(tbl); err != nil {
 					return nil, fmt.Errorf("adding porteuse table %s: %w", tbl.Name, err)
 				}
 			}
 
-		case "UN_UN", "ZERO_UN":
-			if len(links) >= 2 {
-				targetEntity := mcd.GetEntity(links[0].EntityName)
-				sourceEntity := mcd.GetEntity(links[1].EntityName)
-				if targetEntity == nil || sourceEntity == nil || len(targetEntity.Attributes) == 0 {
-					continue
-				}
-
-				tbl := mpd.GetTable(strings.ToLower(sourceEntity.Name))
-				if tbl == nil {
-					continue
-				}
-				pkAttr := targetEntity.Attributes[0]
-				targetName := strings.ToLower(targetEntity.Name)
-				pkCode := pkAttr.Code
-
-				// Déduplication : la première association garde le nom par défaut,
-				// les suivantes portent le suffixe du nom de l'association
-				fkColName := targetName + "_" + pkCode
-				if columnExists(tbl, fkColName) {
-					fkColName = fkColName + "_" + strings.ToLower(assoc.Name)
-				}
-
-				notNull := assocType == "UN_UN" && links[1].CardMin == "1"
-				tbl.AddColumn(model.Column{
-					Name:    fkColName,
-					Type:    normalizeType(pkAttr.Type),
-					NotNull: notNull,
-				})
-				tbl.AddForeignKey(fkColName, targetName)
-			}
-
-		case "UN_N", "ZERO_N":
-			var nEntity *model.Entity
-			var oneEntity *model.Entity
+		case assocOneToMany:
+			var nLink, oneLink *model.Link
 			for _, l := range links {
-				entity := mcd.GetEntity(l.EntityName)
-				if entity == nil {
-					continue
-				}
 				if l.CardMax == "N" {
-					nEntity = entity
+					nLink = l
 				} else {
-					oneEntity = entity
+					oneLink = l
 				}
 			}
+			if nLink == nil || oneLink == nil {
+				continue
+			}
+			nEntity := mcd.GetEntity(nLink.EntityName)
+			oneEntity := mcd.GetEntity(oneLink.EntityName)
+			if nEntity == nil || oneEntity == nil {
+				continue
+			}
+			pkAttr, ok := entityPrimaryKey(nEntity)
+			if !ok {
+				continue
+			}
+			tbl := mpd.GetTable(strings.ToLower(oneEntity.Name))
+			if tbl == nil {
+				continue
+			}
 
-			if nEntity != nil && oneEntity != nil && len(nEntity.Attributes) > 0 {
-				tbl := mpd.GetTable(strings.ToLower(oneEntity.Name))
-				if tbl == nil {
-					continue
+			// The FK lives in the entity whose own link has max "1" and
+			// references the identifier of the entity on the N side. It is
+			// NOT NULL when that side's cardmin is "1" (test-002, test-009).
+			notNull := oneLink.CardMin == "1"
+			fkColName := pkAttr.Code
+			reuse := columnExists(tbl, fkColName) && !hasForeignKeyConstraint(tbl, fkColName)
+			if columnExists(tbl, fkColName) && !reuse {
+				fkColName = uniqueColumnName(tbl, fkColName, strings.ToLower(assoc.Name))
+			}
+			if reuse {
+				// SQL reverse engineering keeps the FK column as an entity
+				// attribute: reuse it instead of adding a duplicate column.
+				for i := range tbl.Columns {
+					if tbl.Columns[i].Name == fkColName && notNull {
+						tbl.Columns[i].NotNull = true
+					}
 				}
-				pkAttr := nEntity.Attributes[0]
-				nName := strings.ToLower(nEntity.Name)
-				pkCode := pkAttr.Code
-
-				// Déduplication : la première association garde le nom simple de la PK,
-				// les suivantes portent le suffixe du nom de l'association
-				// (ex. id_e1, id_e1_a2, id_e1_a3 — conforme à la sortie de l'outil d'origine)
-				fkColName := pkCode
-				if columnExists(tbl, fkColName) {
-					fkColName = pkCode + "_" + strings.ToLower(assoc.Name)
-				}
-
-				notNull := assocType != "ZERO_N"
+			} else {
 				tbl.AddColumn(model.Column{
 					Name:    fkColName,
 					Type:    normalizeType(pkAttr.Type),
+					Size:    pkAttr.Size,
 					NotNull: notNull,
 				})
-				// La FK référence la colonne du même nom dans la table référencée :
-				// lorsque le nom est dédupliqué (id_e1_a2, id_e1_a3…), la colonne
-				// correspondante est aussi ajoutée à la table de l'entité côté N,
-				// avec une contrainte UNIQUE (requise pour référencer une colonne
-				// qui n'est pas la clé primaire).
-				nTbl := mpd.GetTable(nName)
-				if nTbl != nil && fkColName != pkCode && !columnExists(nTbl, fkColName) {
-					nTbl.AddColumn(model.Column{
-						Name:    fkColName,
-						Type:    normalizeType(pkAttr.Type),
-						NotNull: notNull,
-						Unique:  true,
-					})
-				}
-				tbl.AddForeignKey(fkColName, nName)
 			}
+			tbl.AddForeignKey(fkColName, strings.ToLower(nEntity.Name))
+
+			// In Merise, a 1:N association with attributes is folded into the
+			// entity on the "1" side (each of its occurrences is linked to a
+			// single association occurrence): the attributes join the FK.
+			addAssociationAttributes(tbl, assoc)
+
+		case assocOneToOne:
+			if len(links) != 2 {
+				continue
+			}
+			hostLink := chooseOneToOneHost(links)
+			otherLink := links[0]
+			if hostLink == links[0] {
+				otherLink = links[1]
+			}
+			hostEntity := mcd.GetEntity(hostLink.EntityName)
+			otherEntity := mcd.GetEntity(otherLink.EntityName)
+			if hostEntity == nil || otherEntity == nil {
+				continue
+			}
+			pkAttr, ok := entityPrimaryKey(otherEntity)
+			if !ok {
+				continue
+			}
+			tbl := mpd.GetTable(strings.ToLower(hostEntity.Name))
+			if tbl == nil {
+				continue
+			}
+
+			// A single FK is added to one side (not both). UNIQUE enforces the
+			// 1:1 constraint; NOT NULL follows the host side's cardmin.
+			base := strings.ToLower(otherEntity.Name) + "_" + pkAttr.Code
+			fkColName := uniqueColumnName(tbl, base, strings.ToLower(assoc.Name))
+			tbl.AddColumn(model.Column{
+				Name:    fkColName,
+				Type:    normalizeType(pkAttr.Type),
+				Size:    pkAttr.Size,
+				NotNull: hostLink.CardMin == "1",
+				Unique:  true,
+			})
+			tbl.AddForeignKey(fkColName, strings.ToLower(otherEntity.Name))
+
+			addAssociationAttributes(tbl, assoc)
 		}
 	}
 

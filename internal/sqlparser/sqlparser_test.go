@@ -2,6 +2,9 @@ package sqlparser
 
 import (
 	"testing"
+
+	"github.com/brunodabo/analysesi/internal/model"
+	"github.com/brunodabo/analysesi/internal/transformer"
 )
 
 const testSQL = `
@@ -225,8 +228,12 @@ func TestTablesToMCD(t *testing.T) {
 	}
 	// Verify entity attributes are set
 	client := mcd.GetEntity("CLIENT")
-	if client == nil { t.Fatal("expected CLIENT") }
-	if len(client.Attributes) != 3 { t.Fatalf("expected 3 attributes, got %d", len(client.Attributes)) }
+	if client == nil {
+		t.Fatal("expected CLIENT")
+	}
+	if len(client.Attributes) != 3 {
+		t.Fatalf("expected 3 attributes, got %d", len(client.Attributes))
+	}
 }
 
 func TestTablesToMCDImplicitFKTableIDConvention(t *testing.T) {
@@ -279,4 +286,84 @@ CREATE TABLE COMMANDE (id_commande INTEGER PRIMARY KEY, id_client INTEGER, id_co
 			t.Error("unexpected self-referencing association")
 		}
 	}
+}
+
+// A declared FK must produce Merise cardinalities on the right sides:
+// the referencing table (which holds the FK) is the "1" side, the referenced
+// table is the "N" side.
+func TestTablesToMCDForeignKeyCardinalities(t *testing.T) {
+	sql := `CREATE TABLE CLIENT (
+  id_client INT NOT NULL PRIMARY KEY,
+  nom VARCHAR(30)
+);
+CREATE TABLE COMMANDE (
+  id_commande INT NOT NULL PRIMARY KEY,
+  date DATE,
+  id_client INT NOT NULL,
+  FOREIGN KEY (id_client) REFERENCES CLIENT (id_client)
+);`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	mcd := TablesToMCD(tables)
+
+	linkByEntity := map[string]*model.Link{}
+	for _, l := range mcd.Links {
+		linkByEntity[l.EntityName] = l
+	}
+	commande := linkByEntity["COMMANDE"]
+	client := linkByEntity["CLIENT"]
+	if commande == nil || client == nil {
+		t.Fatalf("expected links for COMMANDE and CLIENT, got %v", linkByEntity)
+	}
+	if commande.CardMin != "1" || commande.CardMax != "1" {
+		t.Errorf("COMMANDE (FK holder) must be (1,1), got (%s,%s)", commande.CardMin, commande.CardMax)
+	}
+	if client.CardMin != "0" || client.CardMax != "N" {
+		t.Errorf("CLIENT (referenced) must be (0,N), got (%s,%s)", client.CardMin, client.CardMax)
+	}
+
+	// The round trip must place the FK back in COMMANDE.
+	mpd, err := transformer.TransformMCDToMPD(mcd)
+	if err != nil {
+		t.Fatalf("TransformMCDToMPD failed: %v", err)
+	}
+	commandeTbl := mpd.GetTable("commande")
+	if commandeTbl == nil {
+		t.Fatal("expected table commande")
+	}
+	ref, ok := commandeTbl.ForeignKeys["id_client"]
+	if !ok {
+		t.Fatalf("expected FK id_client in commande, got %v", commandeTbl.ForeignKeys)
+	}
+	if ref != "client" {
+		t.Errorf("expected FK to client, got %s", ref)
+	}
+}
+
+// A nullable FK column must yield a (0,1) cardinality on the referencing side.
+func TestTablesToMCDForeignKeyNullable(t *testing.T) {
+	sql := `CREATE TABLE CLIENT (
+  id_client INT NOT NULL PRIMARY KEY
+);
+CREATE TABLE COMMANDE (
+  id_commande INT NOT NULL PRIMARY KEY,
+  id_client INT,
+  FOREIGN KEY (id_client) REFERENCES CLIENT (id_client)
+);`
+	tables, err := ParseSQL(sql)
+	if err != nil {
+		t.Fatalf("ParseSQL failed: %v", err)
+	}
+	mcd := TablesToMCD(tables)
+	for _, l := range mcd.Links {
+		if l.EntityName == "COMMANDE" {
+			if l.CardMin != "0" || l.CardMax != "1" {
+				t.Errorf("nullable FK side must be (0,1), got (%s,%s)", l.CardMin, l.CardMax)
+			}
+			return
+		}
+	}
+	t.Fatal("expected a link for COMMANDE")
 }
